@@ -4,6 +4,10 @@
 //! table, so a module of one is a plugin module like any other (types 1000 and 1001, saved in `HDPm`), only always
 //! installed. Their editors draw into the rack cards (`embed`, `crate::ui::rack::lemon_card`).
 //!
+//! Harmor Style is the exception: Honeydew's own clean-room additive synth
+//! (`vendor/lemon-studio/harmor-style`), built the same way. It has no custom editor yet, so its
+//! rack card uses the fallback size until one lands.
+//!
 //! Adding one is its crate in [`lemon_plugins!`]'s list and its dependency line in Cargo.toml
 //! (features `linked` and `embed`). Everything else is read from the plugin, once: at the first use its name, CLAP id
 //! and kind from its CLAP descriptor (no instance), which the picker lists in its LEMON STUDIO section
@@ -53,6 +57,7 @@ const ENTRIES: &[*const c_void] = &lemon_plugins![
     lemon_vocoder,
     press,
     pulp_filter,
+    harmor_style_plugin,
 ];
 
 /// Each one's VST3 copy's class id, by CLAP id: upstream's `Vst3Plugin::VST3_CLASS_ID` (`plugins/*/src/lib.rs`), which
@@ -81,6 +86,7 @@ const VST3_CLASSES: &[(&str, &[u8; 16])] = &[
     ("org.openstudio.citrus", b"LemonStudioCitrs"),
     ("org.openstudio.lemon-drum-sampler", b"LemonStudioDrums"),
     ("org.openstudio.lemon-slicer", b"LemonStudioSlicr"),
+    ("org.honeydew.harmor-style", b"HoneydewHarmorSt"),
 ];
 
 /// The editor size of a plugin that reports none.
@@ -346,13 +352,21 @@ mod tests {
             row("Press", "press", "LemonStudioPress"),
             row("Pulp Filter", "pulp-filter", "LemonStudioPulpF"),
         ];
-        let want: Vec<_> = (want.iter())
+        let mut want: Vec<_> = (want.iter())
             .map(|(n, u, c)| (*n, u.as_str(), c.clone()))
             .collect();
+        // Harmor Style's uid is not under org.openstudio, so it is not one of `row`'s rows.
+        want.push((
+            "Harmor Style",
+            "clap:org.honeydew.harmor-style",
+            Some("HoneydewHarmorSt".to_owned()),
+        ));
         assert_eq!(added, want);
         for &(name, _, _, size) in &got[9..] {
+            // Harmor Style has no custom editor yet (MVP): its card uses the fallback size.
+            let no_editor_yet = name == "Harmor Style";
             assert!(
-                size != super::FALLBACK_SIZE && size.0 > 0 && size.1 > 0,
+                (size != super::FALLBACK_SIZE || no_editor_yet) && size.0 > 0 && size.1 > 0,
                 "{name}: {size:?}"
             );
         }
