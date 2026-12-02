@@ -16,16 +16,24 @@
 //! to know *without* instantiating the plugin: its identity, its
 //! automatable parameter table (ids, ranges, defaults — kept in sync with
 //! `HarmorStyleParams` in the plugin crate; the ids are what songs save, so
-//! never rename one), and the rack-card sections a future editor will draw.
+//! never rename one), and the rack-card sections the editor draws.
 //!
-//! # MVP limits
+//! # Editor
 //!
-//! * No custom editor yet: the rack card uses the host's fallback size and
-//!   the parameters are edited through automation. A dedicated os-ui editor
-//!   is follow-up work.
-//! * The vocal analysis (`harmor_style::analyze_partials`,
-//!   `harmor_style::analyze_pitch_track`) runs offline, not in the audio
-//!   thread. Full time-varying resynthesis is not built here.
+//! The plugin has a custom os-ui editor (`vendor/lemon-studio/harmor-style`,
+//! `editor` / `view`, 640x360): the eight parameters as knobs and faders,
+//! the partial profile (`harmor_style::partial_profile`) drawn as a
+//! spectrum, and the notes sounding now as a voice indicator. Edits go
+//! through `os_plugkit::vals::Vals`, so they show and sound at once and
+//! the host hears them as automation; the parameter ids below are what
+//! songs save, so never rename one.
+//!
+//! # Vocal analysis
+//!
+//! The vocal analysis (`harmor_style::analyze_partials`,
+//! `harmor_style::analyze_pitch_track`) runs offline, not in the audio
+//! thread. Full time-varying resynthesis is built in the engine
+//! (`harmor_style::analyze_partial_tracks`, `harmor_style::resynthesize`).
 //!
 //! # Next phase (not built here)
 //!
@@ -45,9 +53,10 @@ pub const CLAP_ID: &str = "org.honeydew.harmor-style";
 /// Its VST3 copy's class id, by which an installed copy is known.
 pub const VST3_CLASS_ID: &[u8; 16] = b"HoneydewHarmorSt";
 
-/// Whether the plugin has a custom editor yet. False in the MVP: the rack
-/// card uses the fallback size.
-pub const HAS_EDITOR: bool = false;
+/// Whether the plugin has a custom editor. True since Phase 2: the rack
+/// card shows the os-ui editor (`harmor_style_plugin::view::W` x `::H`)
+/// instead of the fallback size.
+pub const HAS_EDITOR: bool = true;
 
 /// One automatable parameter: the row the Modules browser / automation
 /// lanes show, and the value the engine applies.
@@ -172,6 +181,6 @@ mod tests {
         assert_eq!(param("nope"), None);
         assert_eq!(CLAP_ID, "org.honeydew.harmor-style");
         assert_eq!(VST3_CLASS_ID.len(), 16);
-        assert!(!HAS_EDITOR, "flip this when the editor lands");
+        assert!(HAS_EDITOR, "the Phase 2 editor must be on");
     }
 }

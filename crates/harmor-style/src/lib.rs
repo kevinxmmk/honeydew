@@ -36,6 +36,12 @@
 //! add that stage: it consumes [`PitchPoint`]s and produces a corrected
 //! pitch curve, which the engine already applies per voice
 //! ([`Engine::bend`]).
+//!
+//! Time-varying resynthesis *is* built here (Phase 2): [`analyze_partial_tracks`]
+//! follows partials frame by frame and [`resynthesize`] plays the resulting
+//! [`PartialTrack`]s back with per-sample interpolation, so a vocal's partials
+//! can move in frequency and amplitude over time instead of being frozen in
+//! one window.
 
 use std::f32::consts::{FRAC_PI_4, TAU};
 
@@ -133,6 +139,27 @@ fn formant_gain(harmonic: f32, formant_ratio: f32) -> f32 {
 /// stays clear instead of harsh.
 fn base_amplitude(harmonic: f32) -> f32 {
     1.0 / harmonic
+}
+
+/// The partial amplitudes the engine plays for a formant shift, normalised
+/// so they sum to 1.0: the same profile [`Voice::retune`] loads, and the
+/// editor draws as its spectrum / partial display. One source of truth, so
+/// what the editor shows is what the synth sounds like. `count` is capped
+/// at [`MAX_PARTIALS`].
+pub fn partial_profile(formant_shift: f32, count: usize) -> Vec<f32> {
+    let count = count.min(MAX_PARTIALS);
+    let ratio = 2.0f32.powf(formant_shift.clamp(-12.0, 12.0) / 12.0);
+    let mut amps: Vec<f32> = (0..count)
+        .map(|n| {
+            let harmonic = (n + 1) as f32;
+            base_amplitude(harmonic) * formant_gain(harmonic, ratio)
+        })
+        .collect();
+    let sum = amps.iter().sum::<f32>().max(1e-6);
+    for amp in &mut amps {
+        *amp /= sum;
+    }
+    amps
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -304,15 +331,9 @@ impl Voice {
         self.freq = self.base_freq
             * 2.0f32.powf(params.pitch_shift / 12.0)
             * 2.0f32.powf(self.pitch_cents / 1200.0);
-        let ratio = 2.0f32.powf(params.formant_shift / 12.0);
-        let mut sum = 0.0f32;
-        for n in 0..MAX_PARTIALS {
-            let harmonic = (n + 1) as f32;
-            let amp = base_amplitude(harmonic) * formant_gain(harmonic, ratio);
-            self.amps[n] = amp;
-            sum += amp;
-        }
-        self.amp_sum = sum.max(1e-6);
+        let profile = partial_profile(params.formant_shift, MAX_PARTIALS);
+        self.amps.copy_from_slice(&profile);
+        self.amp_sum = self.amps.iter().sum::<f32>().max(1e-6);
         let cutoff = params.cutoff.clamp(200.0, 18000.0);
         self.filter_coeff = 1.0 - (-TAU * cutoff / self.env.sample_rate).exp();
     }
@@ -579,9 +600,9 @@ pub struct PartialSpectrum {
 ///
 /// This is deliberately simple — a Hann-windowed DFT at the harmonic
 /// frequencies — and it is the hook for vocal resynthesis: a sample's
-/// partials can be loaded into the engine's partial table. Full
-/// time-varying resynthesis (tracking partials frame by frame, as Harmor
-/// does) is not built here; see the module docs.
+/// partials can be loaded into the engine's partial table. The time-varying
+/// version is [`analyze_partial_tracks`]: it runs this analysis once per
+/// frame and follows each partial across frames.
 pub fn analyze_partials(
     samples: &[f32],
     sample_rate: u32,
@@ -713,6 +734,316 @@ pub fn analyze_pitch_track(
     track
 }
 
+/// One sample of a tracked partial: its frequency and amplitude at
+/// `time_secs`. Produced by [`analyze_partial_tracks`], consumed by
+/// [`resynthesize`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrackPoint {
+    pub time_secs: f32,
+    pub frequency_hz: f32,
+    pub amplitude: f32,
+}
+
+/// One partial followed across the frames of an analysis: a sine that
+/// moves in frequency and amplitude over time, instead of a single frozen
+/// spectrum. A track is born when a partial appears in a frame, follows
+/// the nearest partial in the next frames (frequency continuity), and
+/// ends when it is not found for two frames in a row.
+///
+/// This is the time-varying resynthesis data (Phase 2). It is deliberately
+/// capped at [`MAX_PARTIALS`] tracks and pruned to partials that carry
+/// real energy, so the analysis stays cheap and the resynthesis stays
+/// clean: weak, flickering partials are dropped rather than resynthesised
+/// as noise.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PartialTrack {
+    /// The harmonic this track started as (1 = the fundamental). A track
+    /// keeps its birth harmonic even as its frequency glides.
+    pub harmonic: usize,
+    /// One point per frame the track covers, in time order.
+    pub points: Vec<TrackPoint>,
+}
+
+impl PartialTrack {
+    /// The track's first / last time, or 0.0 for an empty track.
+    pub fn start_secs(&self) -> f32 {
+        self.points.first().map_or(0.0, |p| p.time_secs)
+    }
+
+    pub fn end_secs(&self) -> f32 {
+        self.points.last().map_or(0.0, |p| p.time_secs)
+    }
+
+    /// The loudest amplitude the track ever reaches.
+    pub fn max_amplitude(&self) -> f32 {
+        self.points.iter().fold(0.0f32, |m, p| m.max(p.amplitude))
+    }
+
+    /// The track's frequency at `time_secs`, linearly interpolated
+    /// between its points; held at the ends.
+    pub fn frequency_at(&self, time_secs: f32) -> f32 {
+        self.value_at(time_secs, |p| p.frequency_hz)
+    }
+
+    /// The track's amplitude at `time_secs`, linearly interpolated between
+    /// its points. Zero before the track starts, and ramping to zero over
+    /// [`KILL_FADE_SECS`] after its last point, so a track never starts or
+    /// ends mid-cycle with a click.
+    pub fn amplitude_at(&self, time_secs: f32) -> f32 {
+        let Some(first) = self.points.first() else {
+            return 0.0;
+        };
+        let Some(last) = self.points.last() else {
+            return 0.0;
+        };
+        if time_secs < first.time_secs {
+            return 0.0;
+        }
+        if time_secs > last.time_secs {
+            let past = time_secs - last.time_secs;
+            if past >= KILL_FADE_SECS {
+                return 0.0;
+            }
+            return last.amplitude * (1.0 - past / KILL_FADE_SECS);
+        }
+        self.value_at(time_secs, |p| p.amplitude)
+    }
+
+    fn value_at(&self, time_secs: f32, pick: fn(&TrackPoint) -> f32) -> f32 {
+        let Some(first) = self.points.first() else {
+            return 0.0;
+        };
+        if self.points.len() == 1 || time_secs <= first.time_secs {
+            return pick(first);
+        }
+        let Some(last) = self.points.last() else {
+            return 0.0;
+        };
+        if time_secs >= last.time_secs {
+            return pick(last);
+        }
+        for w in self.points.windows(2) {
+            let (a, b) = (&w[0], &w[1]);
+            if time_secs >= a.time_secs && time_secs <= b.time_secs {
+                let span = (b.time_secs - a.time_secs).max(1e-6);
+                let t = (time_secs - a.time_secs) / span;
+                return pick(a) * (1.0 - t) + pick(b) * t;
+            }
+        }
+        pick(last)
+    }
+}
+
+/// A partial being tracked across frames: its points so far, the frame it
+/// was last seen in, and its last frequency (for the continuity match).
+struct TrackBuilder {
+    harmonic: usize,
+    points: Vec<TrackPoint>,
+    last_frame: usize,
+    last_freq: f32,
+    /// Already matched to a partial in the frame being processed.
+    used: bool,
+}
+
+/// Analyse `samples` (mono) frame by frame and follow its partials across
+/// frames, returning one [`PartialTrack`] per partial that carries real
+/// energy (at most [`MAX_PARTIALS`]).
+///
+/// Each frame is a Hann-windowed DFT at the harmonics of that frame's
+/// fundamental ([`analyze_partials`]); the fundamental itself comes from
+/// [`analyze_pitch_track`] when it is confident, else from
+/// `fundamental_hz`. A partial joins the open track whose last frequency
+/// is nearest to it (within 8% of its frequency, at least 8 Hz); a partial
+/// with no track near it starts a new one. A track survives one missed
+/// frame (a brief dropout), then closes. Tracks shorter than two frames
+/// and tracks quieter than 1% of the loudest are dropped.
+///
+/// Offline analysis only — it is too heavy for the audio thread. Returns
+/// an empty list for empty input.
+pub fn analyze_partial_tracks(
+    samples: &[f32],
+    sample_rate: u32,
+    fundamental_hz: f32,
+    window_secs: f32,
+    hop_secs: f32,
+) -> Vec<PartialTrack> {
+    let mut tracks = Vec::new();
+    if samples.is_empty() || sample_rate == 0 || fundamental_hz <= 0.0 {
+        return tracks;
+    }
+    let sr = sample_rate as f32;
+    let window = ((window_secs * sr) as usize).clamp(256, 8192);
+    let hop = ((hop_secs * sr) as usize).clamp(128, window);
+    let pitch = analyze_pitch_track(samples, sample_rate, window_secs, hop_secs);
+    let mut open: Vec<TrackBuilder> = Vec::new();
+    let mut frame = 0usize;
+    let mut start = 0usize;
+    while start + window <= samples.len() {
+        let time_secs = (start as f32 + window as f32 / 2.0) / sr;
+        let f0 = pitch
+            .get(frame)
+            .filter(|p| p.confidence > 0.3 && p.frequency_hz > 0.0)
+            .map_or(fundamental_hz, |p| p.frequency_hz);
+        let spectrum = analyze_partials(
+            &samples[start..start + window],
+            sample_rate,
+            f0,
+            MAX_PARTIALS,
+        );
+        let frame_max = spectrum.magnitudes.iter().fold(0.0f32, |m, &v| m.max(v));
+        // Strongest partials first, so a loud partial claims its track
+        // before a quiet neighbour can steal it.
+        let mut order: Vec<usize> = (0..spectrum.magnitudes.len()).collect();
+        order.sort_by(|&a, &b| {
+            spectrum.magnitudes[b]
+                .partial_cmp(&spectrum.magnitudes[a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for b in open.iter_mut() {
+            b.used = false;
+        }
+        for &p in &order {
+            let amp = spectrum.magnitudes[p];
+            if amp < 0.005 || amp < 0.01 * frame_max {
+                continue;
+            }
+            let freq = f0 * (p + 1) as f32;
+            let tol = (0.08 * freq).max(8.0);
+            let mut best: Option<usize> = None;
+            let mut best_diff = f32::MAX;
+            for (i, b) in open.iter().enumerate() {
+                if b.used || frame.saturating_sub(b.last_frame) > 1 {
+                    continue;
+                }
+                let diff = (b.last_freq - freq).abs();
+                if diff <= tol && diff < best_diff {
+                    best_diff = diff;
+                    best = Some(i);
+                }
+            }
+            let point = TrackPoint {
+                time_secs,
+                frequency_hz: freq,
+                amplitude: amp,
+            };
+            match best {
+                Some(i) => {
+                    open[i].used = true;
+                    open[i].points.push(point);
+                    open[i].last_frame = frame;
+                    open[i].last_freq = freq;
+                }
+                None => open.push(TrackBuilder {
+                    harmonic: p + 1,
+                    points: vec![point],
+                    last_frame: frame,
+                    last_freq: freq,
+                    used: true,
+                }),
+            }
+        }
+        // Close tracks that missed two frames in a row; the rest stay open.
+        let mut kept: Vec<TrackBuilder> = Vec::new();
+        for b in open {
+            if frame.saturating_sub(b.last_frame) > 1 {
+                if b.points.len() >= 2 {
+                    tracks.push(PartialTrack {
+                        harmonic: b.harmonic,
+                        points: b.points,
+                    });
+                }
+            } else {
+                kept.push(b);
+            }
+        }
+        open = kept;
+        start += hop;
+        frame += 1;
+    }
+    for b in open {
+        if b.points.len() >= 2 {
+            tracks.push(PartialTrack {
+                harmonic: b.harmonic,
+                points: b.points,
+            });
+        }
+    }
+    // Prune the quietest: only partials that carry real energy survive,
+    // and never more than the engine's partial bank.
+    let loudest = tracks
+        .iter()
+        .map(|t| t.max_amplitude())
+        .fold(0.0f32, |m, v| m.max(v));
+    tracks.retain(|t| t.max_amplitude() >= 0.01 * loudest);
+    tracks.sort_by(|a, b| {
+        b.max_amplitude()
+            .partial_cmp(&a.max_amplitude())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    tracks.truncate(MAX_PARTIALS);
+    tracks.sort_by_key(|t| t.harmonic);
+    tracks
+}
+
+/// Resynthesise `tracks` (see [`analyze_partial_tracks`]) as mono audio:
+/// one phase-continuous sine per track, its frequency and amplitude
+/// interpolated between the track's points every sample, so frame changes
+/// never click. A track's phase starts at zero, so it fades in from
+/// silence; its amplitude ramps to zero after its last point
+/// ([`PartialTrack::amplitude_at`]).
+///
+/// The whole buffer gets a 5 ms fade at both ends, and the output is
+/// peak-guarded to 1.0 (scaled down only when it would exceed it), so a
+/// resynthesis can never hard-clip. Returns an empty buffer for empty
+/// tracks, a zero sample rate or a non-positive duration.
+pub fn resynthesize(tracks: &[PartialTrack], sample_rate: u32, duration_secs: f32) -> Vec<f32> {
+    if tracks.is_empty() || sample_rate == 0 || duration_secs <= 0.0 {
+        return Vec::new();
+    }
+    let sr = sample_rate as f32;
+    let n = (duration_secs * sr) as usize;
+    let mut out = vec![0.0f32; n];
+    let mut phases = vec![0.0f32; tracks.len()];
+    for (i, o) in out.iter_mut().enumerate() {
+        let t = i as f32 / sr;
+        let mut s = 0.0f32;
+        for (k, track) in tracks.iter().enumerate() {
+            let amp = track.amplitude_at(t);
+            if amp <= 0.0 {
+                continue;
+            }
+            let freq = track.frequency_at(t);
+            if freq <= 0.0 {
+                continue;
+            }
+            phases[k] += freq / sr;
+            if phases[k] >= 1.0 {
+                phases[k] -= 1.0;
+            }
+            s += amp * (phases[k] * TAU).sin();
+        }
+        *o = s;
+    }
+    // 5 ms fades at both ends: the buffer starts and ends at zero.
+    let fade = ((KILL_FADE_SECS * sr) as usize).min(n / 2);
+    for i in 0..fade {
+        let g = i as f32 / fade as f32;
+        out[i] *= g;
+        out[n - 1 - i] *= g;
+    }
+    let peak = out.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+    if peak > 1.0 {
+        let g = 1.0 / peak;
+        for v in &mut out {
+            *v *= g;
+        }
+    }
+    for v in &mut out {
+        *v = flush(*v);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -815,8 +1146,10 @@ mod tests {
     #[test]
     fn pitch_shift_up_an_octave_doubles_the_fundamental() {
         let mut engine = Engine::new(SR);
-        let mut params = Params::default();
-        params.pitch_shift = 12.0;
+        let params = Params {
+            pitch_shift: 12.0,
+            ..Params::default()
+        };
         engine.set_params(params);
         engine.note_on(69, 1.0); // A4, 440 Hz -> 880 Hz
         let (left, _) = render_secs(&mut engine, 0.25);
@@ -837,8 +1170,10 @@ mod tests {
     fn formant_shift_changes_spectrum_without_moving_pitch() {
         let render_with = |formant: f32| {
             let mut engine = Engine::new(SR);
-            let mut params = Params::default();
-            params.formant_shift = formant;
+            let params = Params {
+                formant_shift: formant,
+                ..Params::default()
+            };
             engine.set_params(params);
             engine.note_on(69, 1.0);
             let (left, _) = render_secs(&mut engine, 0.25);
@@ -891,6 +1226,205 @@ mod tests {
                 point.frequency_hz
             );
         }
+    }
+
+    #[test]
+    fn partial_profile_is_normalised_and_fundamental_led() {
+        let profile = partial_profile(0.0, 16);
+        assert_eq!(profile.len(), 16);
+        let sum: f32 = profile.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5, "profile must sum to 1, got {sum}");
+        assert!(profile[0] > profile[1], "the fundamental must dominate");
+        assert!(
+            profile.windows(2).all(|w| w[0] >= w[1] * 0.9),
+            "{profile:?}"
+        );
+        let shifted = partial_profile(12.0, 16);
+        assert!(
+            (profile[2] / profile[8] - shifted[2] / shifted[8]).abs() > 0.01,
+            "formant shift must reshape the profile"
+        );
+    }
+
+    #[test]
+    fn partial_tracking_follows_a_gliding_sine() {
+        // A sine gliding 440 -> 660 Hz over 0.5 s: one track must follow it.
+        let secs = 0.5f32;
+        let n = (SR as f32 * secs) as usize;
+        let samples: Vec<f32> = (0..n)
+            .map(|i| {
+                // A true linear chirp: the phase is the integral of the
+                // gliding frequency, so the pitch really moves 440 -> 660 Hz.
+                let t = i as f32 / SR as f32;
+                0.5 * (TAU * (440.0 * t + 220.0 * t * t)).sin()
+            })
+            .collect();
+        let tracks = analyze_partial_tracks(&samples, SR, 440.0, 0.05, 0.025);
+        assert!(!tracks.is_empty(), "a gliding sine must produce tracks");
+        let track = tracks
+            .iter()
+            .max_by(|a, b| {
+                a.max_amplitude()
+                    .partial_cmp(&b.max_amplitude())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap();
+        assert_eq!(track.harmonic, 1, "the loudest track is the fundamental");
+        assert!(
+            track.points.len() >= 5,
+            "need several frames: {:?}",
+            track.points.len()
+        );
+        let first = track.points.first().unwrap();
+        let last = track.points.last().unwrap();
+        assert!(
+            (first.frequency_hz - 440.0).abs() < 40.0,
+            "track must start near 440 Hz, got {}",
+            first.frequency_hz
+        );
+        assert!(
+            (last.frequency_hz - 660.0).abs() < 60.0,
+            "track must end near 660 Hz, got {}",
+            last.frequency_hz
+        );
+        for p in &track.points {
+            assert!(
+                (p.amplitude - 0.5).abs() < 0.15,
+                "amplitude must stay near 0.5, got {:?}",
+                p.amplitude
+            );
+        }
+    }
+
+    #[test]
+    fn partial_tracks_have_no_sudden_jumps() {
+        // Two steady sines: each track's frequency must move smoothly.
+        let n = (SR as f32 * 0.4) as usize;
+        let samples: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / SR as f32;
+                0.4 * (TAU * 440.0 * t).sin() + 0.3 * (TAU * 880.0 * t).sin()
+            })
+            .collect();
+        let tracks = analyze_partial_tracks(&samples, SR, 440.0, 0.05, 0.025);
+        assert!(
+            tracks.len() >= 2,
+            "two sines must give two tracks: {}",
+            tracks.len()
+        );
+        for track in &tracks {
+            for w in track.points.windows(2) {
+                let ratio = w[1].frequency_hz / w[0].frequency_hz.max(1e-6);
+                assert!(
+                    (0.9..1.1).contains(&ratio),
+                    "track {} jumped {} -> {} Hz",
+                    track.harmonic,
+                    w[0].frequency_hz,
+                    w[1].frequency_hz
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resynthesis_has_no_clicks_at_frame_boundaries() {
+        let tracks = vec![
+            PartialTrack {
+                harmonic: 1,
+                points: (0..20)
+                    .map(|i| TrackPoint {
+                        time_secs: i as f32 * 0.025,
+                        frequency_hz: 440.0 + i as f32 * 11.0,
+                        amplitude: 0.5,
+                    })
+                    .collect(),
+            },
+            PartialTrack {
+                harmonic: 2,
+                points: (0..20)
+                    .map(|i| TrackPoint {
+                        time_secs: i as f32 * 0.025,
+                        frequency_hz: 880.0 + i as f32 * 22.0,
+                        amplitude: 0.25,
+                    })
+                    .collect(),
+            },
+        ];
+        let out = resynthesize(&tracks, SR, 0.5);
+        assert_eq!(out.len(), (SR as f32 * 0.5) as usize);
+        assert!(out.iter().all(|v| v.is_finite()));
+        assert!(peak(&out) <= 1.0, "resynthesis must never hard-clip");
+        assert!(peak(&out) > 0.2, "resynthesis must be audible");
+        // No clicks: the steepest sample-to-sample step of these sines
+        // (649 Hz at 0.5, 1298 Hz at 0.25) is ~0.085/sample at 48 kHz; a
+        // discontinuity from a frame change would be far larger.
+        let max_step = out
+            .windows(2)
+            .fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
+        assert!(max_step < 0.12, "max step {max_step} looks like a click");
+        // Edge fades: the buffer starts and ends at exactly zero, and
+        // stays small through the first/last few samples.
+        assert_eq!(out[0], 0.0);
+        assert_eq!(out[out.len() - 1], 0.0);
+        assert!(out[..12].iter().all(|&v| v.abs() < 0.05));
+        assert!(out[out.len() - 12..].iter().all(|&v| v.abs() < 0.05));
+    }
+
+    #[test]
+    fn resynthesis_of_many_partials_stays_bounded() {
+        // 64 partials at once (a full bank): still finite, still <= 1.0.
+        let tracks: Vec<PartialTrack> = (1..=64)
+            .map(|h| PartialTrack {
+                harmonic: h,
+                points: vec![
+                    TrackPoint {
+                        time_secs: 0.0,
+                        frequency_hz: 110.0 * h as f32,
+                        amplitude: 0.5 / h as f32,
+                    },
+                    TrackPoint {
+                        time_secs: 0.5,
+                        frequency_hz: 110.0 * h as f32,
+                        amplitude: 0.5 / h as f32,
+                    },
+                ],
+            })
+            .collect();
+        let out = resynthesize(&tracks, SR, 0.5);
+        assert!(out.iter().all(|v| v.is_finite()));
+        assert!(peak(&out) <= 1.0);
+        assert!(peak(&out) > 0.05);
+    }
+
+    #[test]
+    fn piano_roll_retrigger_release_and_polyphony_still_hold() {
+        // The Phase 1 voice rules, re-pinned after the resynthesis work:
+        // retrigger kills, release ends at zero, polyphony stays capped.
+        let mut engine = Engine::new(SR);
+        for _ in 0..20 {
+            engine.note_on(69, 1.0);
+            let (buf, _) = render_secs(&mut engine, 0.02);
+            assert!(buf.iter().all(|v| v.is_finite()));
+        }
+        assert_eq!(
+            engine.voices(),
+            1,
+            "retriggering one pitch leaves one voice"
+        );
+        for note in 40..60 {
+            engine.note_on(note, 1.0);
+        }
+        let (left, right) = render_secs(&mut engine, 0.2);
+        assert!(peak(&left) <= 1.0 && peak(&right) <= 1.0);
+        assert!(engine.voices() <= MAX_VOICES);
+        for _ in 0..2 {
+            render_secs(&mut engine, 1.0);
+        }
+        // Everything released by now must have freed its voice; sounding
+        // voices (still held) are at most the cap, and the output is clean.
+        let (tail, _) = render_secs(&mut engine, 0.05);
+        assert!(tail.iter().all(|v| v.is_finite()));
+        assert!(engine.voices() <= MAX_VOICES);
     }
 
     #[test]

@@ -16,10 +16,11 @@
 //!   more than many features. The parameter table is the single source of
 //!   truth in `crate::plugins::harmor_style` (Honeydew side); keep the two
 //!   in sync.
-//! * No custom editor yet: `Plugin::editor` is left at nih-plug's default
-//!   (`None`), so the rack card uses the fallback size and the parameters
-//!   are edited through automation. A dedicated os-ui editor is follow-up
-//!   work, not a reason to hold this back.
+//! * The custom editor (`editor` / `view`, os-ui) edits the eight
+//!   parameters through `os_plugkit::vals::Vals`, so an edit shows and
+//!   sounds at once and the host hears it as automation. It also draws
+//!   the partial profile (`harmor_style::partial_profile`) and the notes
+//!   sounding now (`HarmorStyleParams::playing`).
 //! * Voice cleanliness lives in the engine: a repeated note kills the old
 //!   voice with a 5 ms fade, a note-off always releases to exactly zero,
 //!   polyphony is capped at 8 voices with quietest-first stealing. See
@@ -27,17 +28,32 @@
 
 #![allow(semicolon_in_expressions_from_non_local_macros)]
 
+#[cfg(feature = "editor")]
+pub mod editor;
+#[cfg(feature = "editor")]
+pub mod view;
+
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use harmor_style::{Engine, Params as EngineParams};
 use nih_plug::prelude::*;
 use os_plugkit::levels::Levels as ChannelLevels;
+use os_plugkit::live::LiveEdits;
 
 /// The plugin's automatable parameters. The ids are stable: songs save
 /// them, so never rename one.
 #[derive(Params)]
 pub struct HarmorStyleParams {
+    /// The editor's edits the host has not handed back yet: the audio
+    /// thread reads parameters through this, so an editor edit sounds at
+    /// once (`os_plugkit::live::LiveEdits`, `os_plugkit::vals::Vals`).
+    pub live: Arc<LiveEdits>,
+    /// The keys held down, the host's notes (bit `k % 64` of word `k / 64`
+    /// for key `k`), as of the audio thread's last block: the editor's
+    /// voice indicator shows them.
+    pub playing: [AtomicU64; 2],
     #[id = "pitch"]
     pub pitch_shift: FloatParam,
     #[id = "formant"]
@@ -59,6 +75,8 @@ pub struct HarmorStyleParams {
 impl Default for HarmorStyleParams {
     fn default() -> Self {
         HarmorStyleParams {
+            live: Arc::new(LiveEdits::default()),
+            playing: [AtomicU64::new(0), AtomicU64::new(0)],
             pitch_shift: FloatParam::new(
                 "Pitch Shift",
                 0.0,
@@ -159,17 +177,33 @@ impl Default for HarmorStylePlugin {
 impl HarmorStylePlugin {
     /// Push the current parameter values into the engine. Called once per
     /// block, so automation moves the sound without restarting any voice.
+    /// Values come through `live`, so an editor edit sounds at once, before
+    /// the host hands it back.
     fn apply_params(&mut self) {
+        let live = &self.params.live;
         self.engine.set_params(EngineParams {
-            pitch_shift: self.params.pitch_shift.value(),
-            formant_shift: self.params.formant_shift.value(),
-            attack: self.params.attack.value(),
-            decay: self.params.decay.value(),
-            sustain: self.params.sustain.value(),
-            release: self.params.release.value(),
-            cutoff: self.params.cutoff.value(),
-            volume: self.params.volume.value(),
+            pitch_shift: live.value(&self.params.pitch_shift),
+            formant_shift: live.value(&self.params.formant_shift),
+            attack: live.value(&self.params.attack),
+            decay: live.value(&self.params.decay),
+            sustain: live.value(&self.params.sustain),
+            release: live.value(&self.params.release),
+            cutoff: live.value(&self.params.cutoff),
+            volume: live.value(&self.params.volume),
         });
+    }
+
+    /// The held keys for the editor.
+    fn show_playing(&self) {
+        let mut bits = [0u64; 2];
+        for h in &self.held {
+            if h.note < 128 {
+                bits[usize::from(h.note / 64)] |= 1 << (h.note % 64);
+            }
+        }
+        for (a, b) in self.params.playing.iter().zip(bits) {
+            a.store(b, Ordering::Relaxed);
+        }
     }
 }
 
@@ -207,10 +241,18 @@ impl Plugin for HarmorStylePlugin {
         true
     }
 
+    #[cfg(feature = "editor")]
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
+        Some(Box::new(editor::HarmorStyleEditor::new(
+            self.params.clone(),
+        )))
+    }
+
     fn reset(&mut self) {
         self.engine.all_off();
         self.held.clear();
         self.ringing.clear();
+        self.show_playing();
     }
 
     fn process(
@@ -357,6 +399,7 @@ impl Plugin for HarmorStylePlugin {
             self.engine
                 .render(&mut left[0][at..len], &mut right[0][at..len]);
         }
+        self.show_playing();
         if self.engine.voices() > 0 {
             ProcessStatus::KeepAlive
         } else {
@@ -420,5 +463,25 @@ mod tests {
         assert_eq!(HarmorStylePlugin::CLAP_ID, "org.honeydew.harmor-style");
         assert_eq!(HarmorStylePlugin::VST3_CLASS_ID.len(), 16);
         assert_eq!(HarmorStylePlugin::NAME, "Harmor Style");
+    }
+
+    /// Editor edits sound at once through `live`, and the voice indicator
+    /// starts empty.
+    #[test]
+    fn editor_edits_sound_at_once() {
+        let params = HarmorStyleParams::default();
+        assert_eq!(params.live.value(&params.pitch_shift), 0.0);
+        assert_eq!(
+            params
+                .playing
+                .iter()
+                .map(|a| a.load(Ordering::Relaxed))
+                .collect::<Vec<_>>(),
+            [0, 0]
+        );
+        // An editor edit (normalised 0.75 = +12 st) sounds before the host
+        // hands it back.
+        params.live.set(params.pitch_shift.as_ptr(), 0.75);
+        assert_eq!(params.live.value(&params.pitch_shift), 12.0);
     }
 }
