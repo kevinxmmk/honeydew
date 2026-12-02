@@ -11,20 +11,25 @@ doctest = false
 
 [features]
 default = ["editor"]
-# MVP has no custom editor: the rack card uses the host's fallback size and
-# the parameters are automatable. (A dedicated os-ui editor is follow-up work.)
-editor = []
+# The plugin's editor and the windows it opens in (upstream's; Honeydew builds it).
+editor = ["os-plugkit/gui"]
 # Compiled into Honeydew: no exported plugin entry points (they would clash
 # with the other built-in plugins).
 linked = []
 # Honeydew (vendored addition): the editor draws into Honeydew's own window
 # (`os-plugkit`'s `embed`).
-embed = ["os-plugkit/embed"]
+embed = ["os-plugkit/embed", "os-hostlink/embed"]
 
 [dependencies]
 nih_plug = { path = "../../nih-plug" }
 harmor-style = { path = "../../../crates/harmor-style" }
+os-hostlink = { path = "../os-hostlink" }
 os-plugkit = { path = "../os-plugkit" }
+os-theme = { path = "../os-theme" }
+os-ui = { path = "../os-ui" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Controls", "Win32_System_LibraryLoader"] }
 
 [lints.rust]
 unknown_lints = "allow"

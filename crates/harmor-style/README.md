@@ -45,13 +45,24 @@ Harmor workflow used to edit a vocal's pitch.
 
 - `analyze_partials` — Hann-windowed DFT at the harmonic frequencies.
   The hook for vocal resynthesis: a sample's partials can be loaded into
-  the engine's partial table. Full time-varying resynthesis is not built
-  here.
+  the engine's partial table.
+- `analyze_partial_tracks` — the same analysis once per frame, with each
+  partial followed across frames by frequency continuity (one missed
+  frame tolerated). Returns `PartialTrack`s (frequency + amplitude over
+  time), capped at 64 tracks and pruned to partials that carry real
+  energy.
+- `resynthesize` — plays `PartialTrack`s back as phase-continuous
+  sines, interpolating frequency and amplitude every sample, with 5 ms
+  edge fades and a peak guard at 1.0, so frame changes never click.
 - `analyze_pitch_track` — autocorrelation pitch curve (`PitchPoint`:
   time, frequency, confidence). This is the seam for the planned next
   phase, vocal correction in the style of NewTone: a correction stage
   will take these points, flatten / quantise the curve, and the engine
   already applies a corrected pitch per voice through `Engine::bend`.
+  That correction is *not* built here.
+- `partial_profile` — the normalised partial amplitudes for a formant
+  shift: the single source of truth for the engine's voice amplitudes
+  and for the editor's spectrum display.
 
 ## Tests
 
@@ -59,4 +70,8 @@ Harmor workflow used to edit a vocal's pitch.
 output, release to exact zero, retrigger without doubling, bounded
 output with 16 simultaneous notes, voice-stealing cap, pitch shift
 doubling the fundamental, formant reshaping the spectrum without moving
-the pitch, sine analysis, pitch tracking, envelope stages.
+the pitch, sine analysis, pitch tracking, envelope stages, plus the
+Phase 2 tests: partial-profile normalisation, tracking a gliding sine,
+track continuity without sudden jumps, click-free resynthesis at frame
+boundaries, bounded resynthesis of a full 64-partial bank, and the
+piano-roll rules (retrigger / release / polyphony cap) re-pinned.

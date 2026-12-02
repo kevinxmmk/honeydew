@@ -5,8 +5,8 @@
 //! installed. Their editors draw into the rack cards (`embed`, `crate::ui::rack::lemon_card`).
 //!
 //! Harmor Style is the exception: Honeydew's own clean-room additive synth
-//! (`vendor/lemon-studio/harmor-style`), built the same way. It has no custom editor yet, so its
-//! rack card uses the fallback size until one lands.
+//! (`vendor/lemon-studio/harmor-style`), built the same way. Its rack card
+//! shows its custom os-ui editor (Phase 2), not the fallback size.
 //!
 //! Adding one is its crate in [`lemon_plugins!`]'s list and its dependency line in Cargo.toml
 //! (features `linked` and `embed`). Everything else is read from the plugin, once: at the first use its name, CLAP id
@@ -363,13 +363,23 @@ mod tests {
         ));
         assert_eq!(added, want);
         for &(name, _, _, size) in &got[9..] {
-            // Harmor Style has no custom editor yet (MVP): its card uses the fallback size.
-            let no_editor_yet = name == "Harmor Style";
+            // Every built-in plugin has a custom editor: no card uses the
+            // fallback size (Harmor Style's editor landed in Phase 2).
             assert!(
-                (size != super::FALLBACK_SIZE || no_editor_yet) && size.0 > 0 && size.1 > 0,
+                size != super::FALLBACK_SIZE && size.0 > 0 && size.1 > 0,
                 "{name}: {size:?}"
             );
         }
+        // Harmor Style's card shows its own editor at its own size.
+        let harmor = got
+            .iter()
+            .find(|(name, _, _, _)| *name == "Harmor Style")
+            .expect("Harmor Style is built in");
+        assert_eq!(
+            harmor.3,
+            (harmor_style_plugin::view::W, harmor_style_plugin::view::H),
+            "Harmor Style's editor size"
+        );
         let keyed: Vec<_> = (super::all().iter())
             .filter(|b| b.sidechain())
             .map(|b| b.name)
