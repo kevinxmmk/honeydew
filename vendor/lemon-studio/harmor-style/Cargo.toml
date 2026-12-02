@@ -1,0 +1,30 @@
+[package]
+name = "harmor-style-plugin"
+description = "Harmor Style: Honeydew's clean-room additive synthesizer as a VST3 / CLAP plugin"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+doctest = false
+
+[features]
+default = ["editor"]
+# MVP has no custom editor: the rack card uses the host's fallback size and
+# the parameters are automatable. (A dedicated os-ui editor is follow-up work.)
+editor = []
+# Compiled into Honeydew: no exported plugin entry points (they would clash
+# with the other built-in plugins).
+linked = []
+# Honeydew (vendored addition): the editor draws into Honeydew's own window
+# (`os-plugkit`'s `embed`).
+embed = ["os-plugkit/embed"]
+
+[dependencies]
+nih_plug = { path = "../../nih-plug" }
+harmor-style = { path = "../../../crates/harmor-style" }
+os-plugkit = { path = "../os-plugkit" }
+
+[lints.rust]
+unknown_lints = "allow"

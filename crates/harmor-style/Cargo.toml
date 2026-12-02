@@ -1,0 +1,10 @@
+[package]
+name = "harmor-style"
+description = "Harmor Style: Honeydew's clean-room additive synthesizer engine (vocal-style pitch/formant editing)"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+doctest = false
